@@ -1,0 +1,603 @@
+Modes:
+  python bot.py backtest --days 30          historical test on exchange candles
+  python bot.py backtest --synthetic        offline logic test on fake data
+  python bot.py run                         paper trading on live prices (default, no keys)
+  python bot.py run --mode live             exchange TESTNET (needs testnet API keys)
+  python bot.py run --mode live --mainnet   REAL MONEY (asks for confirmation)
+
+API keys come from env vars EXCHANGE_API_KEY / EXCHANGE_API_SECRET (/ EXCHANGE_API_PASSWORD).
+Not financial advice. Leveraged trading can lose more than you expect, fast.
+"""
+import argparse
+import json
+import logging
+import os
+import random
+import signal
+import sys
+import time
+from dataclasses import asdict, dataclass, fields
+from datetime import datetime, timezone
+from pathlib import Path
+
+log = logging.getLogger("bot")
+
+
+# --------------------------------------------------------------------------- config
+@dataclass
+class Config:
+    exchange: str = "binanceusdm"        # any ccxt id with USDT-margined perps
+    symbol: str = "ZEC/USDT:USDT"
+    timeframe: str = "15m"
+    mode: str = "paper"                  # paper | live
+    mainnet: bool = False                # live only: False = exchange testnet
+    leverage: int = 20
+    position_pct: float = 20.0           # % of equity used as margin per trade
+    rsi_period: int = 14
+    rsi_buy: float = 40.0
+    rsi_sell: float = 60.0
+    bb_period: int = 20
+    bb_std: float = 2.0
+    allow_short: bool = True             # False = long-only (buy dips, close at highs)
+    take_profit_pct: float = 2.0         # price-move %, not leveraged %
+    stop_loss_pct: float = 1.0           # price-move %
+    min_exit_profit_pct: float = 0.2     # mean-reversion exit only if at least this far in profit
+    max_hold_bars: int = 48
+    cooldown_bars: int = 3
+    max_daily_loss_pct: float = 5.0      # pause entries for the UTC day if equity falls this much
+    history: int = 200                   # candles used for indicators
+    poll_seconds: int = 10
+    paper_equity: float = 1000.0
+    fee_pct: float = 0.05                # per side, used in paper/backtest
+    slippage_pct: float = 0.02           # per side, used in paper/backtest
+    exchange_side_stop: bool = True      # live: also place a reduce-only stop on the exchange
+    close_on_exit: bool = True           # close the position when the bot is stopped
+    max_errors: int = 10                 # consecutive errors before the bot halts
+    state_file: str = "state.json"
+
+
+def validate(cfg: Config):
+    if cfg.mode not in ("paper", "live"):
+        raise SystemExit("mode must be paper or live")
+    if cfg.leverage < 1:
+        raise SystemExit("leverage must be >= 1")
+    if cfg.stop_loss_pct * cfg.leverage >= 80:
+        raise SystemExit("stop_loss_pct x leverage >= 80%: the stop would sit beyond liquidation. Lower one.")
+    if not 0 < cfg.position_pct <= 100:
+        raise SystemExit("position_pct must be in (0, 100]")
+    if cfg.leverage > 10:
+        log.warning("Leverage %sx is very high for a mean-reversion strategy.", cfg.leverage)
+
+
+def tf_ms(tf: str) -> int:
+    return int(tf[:-1]) * {"m": 60_000, "h": 3_600_000, "d": 86_400_000}[tf[-1]]
+
+
+# --------------------------------------------------------------------------- indicators
+def sma(x, n):
+    return sum(x[-n:]) / n
+
+
+def stdev(x, n):
+    w = x[-n:]
+    m = sum(w) / n
+    return (sum((v - m) ** 2 for v in w) / n) ** 0.5
+
+
+def rsi(closes, n=14):
+    if len(closes) < n + 1:
+        return None
+    gains = losses = 0.0
+    for i in range(1, n + 1):
+        d = closes[i] - closes[i - 1]
+        gains += max(d, 0)
+        losses += max(-d, 0)
+    ag, al = gains / n, losses / n
+    for i in range(n + 1, len(closes)):
+        d = closes[i] - closes[i - 1]
+        ag = (ag * (n - 1) + max(d, 0)) / n
+        al = (al * (n - 1) + max(-d, 0)) / n
+    if al == 0:
+        return 100.0
+    return 100 - 100 / (1 + ag / al)
+
+
+# --------------------------------------------------------------------------- strategy
+@dataclass
+class Position:
+    side: str            # "long" | "short"
+    qty: float
+    entry: float
+    opened_ts: object = None
+
+    def pnl_pct(self, price):
+        d = (price - self.entry) / self.entry * 100
+        return d if self.side == "long" else -d
+
+    def price_at(self, pct):
+        m = pct / 100
+        return self.entry * (1 + m) if self.side == "long" else self.entry * (1 - m)
+
+
+class Strategy:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.warmup = max(cfg.bb_period, cfg.rsi_period * 3)
+
+    def entry_signal(self, closes):
+        c = self.cfg
+        if len(closes) < self.warmup:
+            return None
+        r = rsi(closes, c.rsi_period)
+        mid, sd = sma(closes, c.bb_period), stdev(closes, c.bb_period)
+        lower, upper, price = mid - c.bb_std * sd, mid + c.bb_std * sd, closes[-1]
+        if r is None or sd == 0:
+            return None
+        if r <= c.rsi_buy and price <= lower:
+            return "long"
+        if c.allow_short and r >= c.rsi_sell and price >= upper:
+            return "short"
+        return None
+
+    def hard_exit(self, pos, price):
+        pnl = pos.pnl_pct(price)
+        if pnl <= -self.cfg.stop_loss_pct:
+            return "stop_loss"
+        if pnl >= self.cfg.take_profit_pct:
+            return "take_profit"
+        return None
+
+    def soft_exit(self, pos, price, closes, held_bars):
+        c = self.cfg
+        if held_bars >= c.max_hold_bars:
+            return "time_stop"
+        if len(closes) >= c.bb_period and pos.pnl_pct(price) >= c.min_exit_profit_pct:
+            mid = sma(closes, c.bb_period)
+            if (pos.side == "long" and price >= mid) or (pos.side == "short" and price <= mid):
+                return "mean_reversion"
+        return None
+
+    def exit_reason(self, pos, price, closes, held_bars):
+        return self.hard_exit(pos, price) or self.soft_exit(pos, price, closes, held_bars)
+
+
+# --------------------------------------------------------------------------- brokers
+class PaperBroker:
+    """Simulated account. Used for paper trading and backtests."""
+
+    def __init__(self, cfg: Config, equity: float):
+        self.cfg, self.cash, self.pos = cfg, equity, None
+
+    def position(self):
+        return self.pos
+
+    def equity(self, price):
+        u = 0.0
+        if self.pos:
+            sign = 1 if self.pos.side == "long" else -1
+            u = self.pos.qty * (price - self.pos.entry) * sign
+        return self.cash + u
+
+    def size(self, equity, price):
+        return equity * self.cfg.position_pct / 100 * self.cfg.leverage / price
+
+    def _fee(self, notional):
+        return notional * self.cfg.fee_pct / 100
+
+    def open(self, side, qty, price, ts):
+        slip = self.cfg.slippage_pct / 100
+        fill = price * (1 + slip) if side == "long" else price * (1 - slip)
+        self.cash -= self._fee(qty * fill)
+        self.pos = Position(side, qty, fill, ts)
+        return fill
+
+    def close(self, price):
+        p = self.pos
+        slip = self.cfg.slippage_pct / 100
+        fill = price * (1 - slip) if p.side == "long" else price * (1 + slip)
+        sign = 1 if p.side == "long" else -1
+        pnl = p.qty * (fill - p.entry) * sign - self._fee(p.qty * fill)
+        self.cash += pnl
+        self.pos = None
+        return fill, pnl
+
+
+class LiveBroker:
+    """Real orders through ccxt. One-way (not hedge) position mode is assumed."""
+
+    def __init__(self, ex, cfg: Config):
+        self.ex, self.cfg = ex, cfg
+        self.market = ex.market(cfg.symbol)
+        self.quote = self.market["quote"]
+        self.csize = float(self.market.get("contractSize") or 1)
+        for fn, args in ((ex.set_margin_mode, ("isolated", cfg.symbol)),
+                         (ex.set_leverage, (cfg.leverage, cfg.symbol))):
+            try:
+                fn(*args)
+            except Exception as e:  # already set, or unsupported
+                log.warning("Account setup note: %s", e)
+
+    def position(self):
+        for p in self.ex.fetch_positions([self.cfg.symbol]):
+            contracts = float(p.get("contracts") or 0)
+            if contracts > 0:
+                return Position(p["side"], contracts, float(p["entryPrice"]), None)
+        return None
+
+    def equity(self, price):
+        bal = self.ex.fetch_balance().get(self.quote, {})
+        return float(bal.get("total") or 0)
+
+    def size(self, equity, price):
+        notional = equity * self.cfg.position_pct / 100 * self.cfg.leverage
+        qty = float(self.ex.amount_to_precision(self.cfg.symbol, notional / price / self.csize))
+        limits = self.market.get("limits", {})
+        min_amt = (limits.get("amount") or {}).get("min") or 0
+        min_cost = (limits.get("cost") or {}).get("min") or 0
+        if qty < min_amt or qty * price * self.csize < min_cost:
+            log.warning("Computed size %s is below exchange minimums (amount %s, cost %s).", qty, min_amt, min_cost)
+            return 0.0
+        return qty
+
+    def open(self, side, qty, price, ts):
+        order = self.ex.create_order(self.cfg.symbol, "market", "buy" if side == "long" else "sell", qty)
+        fill = float(order.get("average") or order.get("price") or price)
+        pos = self.position()
+        entry = pos.entry if pos else fill
+        if self.cfg.exchange_side_stop:
+            sl = self.cfg.stop_loss_pct / 100
+            stop = entry * (1 - sl) if side == "long" else entry * (1 + sl)
+            try:
+                self.ex.create_order(
+                    self.cfg.symbol, "market", "sell" if side == "long" else "buy", qty, None,
+                    {"stopLossPrice": float(self.ex.price_to_precision(self.cfg.symbol, stop)), "reduceOnly": True})
+            except Exception as e:
+                log.error("Could not place exchange-side stop (bot-side stop still active): %s", e)
+        return entry
+
+    def close(self, price):
+        pos = self.position()
+        if not pos:
+            return price, 0.0
+        order = self.ex.create_order(self.cfg.symbol, "market", "sell" if pos.side == "long" else "buy",
+                                     pos.qty, None, {"reduceOnly": True})
+        try:
+            self.ex.cancel_all_orders(self.cfg.symbol)
+        except Exception as e:
+            log.warning("Could not cancel resting orders: %s", e)
+        fill = float(order.get("average") or order.get("price") or price)
+        sign = 1 if pos.side == "long" else -1
+        return fill, pos.qty * self.csize * (fill - pos.entry) * sign
+
+
+# --------------------------------------------------------------------------- bot loop
+class Bot:
+    def __init__(self, cfg: Config, ex, broker):
+        self.cfg, self.ex, self.broker = cfg, ex, broker
+        self.strat = Strategy(cfg)
+        self.tfms = tf_ms(cfg.timeframe)
+        self.running = True
+        self.day = None
+        self.day_start_equity = None
+        self.paused = False
+        self.cooldown_until = 0
+        self.last_eval_ts = None
+        self.live_opened_ts = None
+        self.last_heartbeat = 0.0
+        self.load_state()
+
+    # -- persistence
+    def save_state(self):
+        d = {"day": self.day, "day_start_equity": self.day_start_equity,
+             "paused": self.paused, "cooldown_until": self.cooldown_until}
+        if isinstance(self.broker, PaperBroker):
+            d["cash"] = self.broker.cash
+            d["pos"] = asdict(self.broker.pos) if self.broker.pos else None
+        tmp = Path(self.cfg.state_file + ".tmp")
+        tmp.write_text(json.dumps(d))
+        tmp.replace(self.cfg.state_file)
+
+    def load_state(self):
+        p = Path(self.cfg.state_file)
+        if not p.exists():
+            return
+        try:
+            d = json.loads(p.read_text())
+            self.day = d.get("day")
+            self.day_start_equity = d.get("day_start_equity")
+            self.paused = d.get("paused", False)
+            self.cooldown_until = d.get("cooldown_until", 0)
+            if isinstance(self.broker, PaperBroker):
+                self.broker.cash = d.get("cash", self.broker.cash)
+                pos = d.get("pos")
+                self.broker.pos = Position(**pos) if pos else None
+            log.info("Resumed state from %s", p)
+        except Exception as e:
+            log.warning("Could not read state file (%s); starting fresh.", e)
+
+    def log_trade(self, action, side, price, qty, pnl, reason, equity):
+        path = Path("trades.csv")
+        new = not path.exists()
+        with path.open("a") as f:
+            if new:
+                f.write("time,action,side,price,qty,pnl,reason,equity\n")
+            f.write(f"{datetime.now(timezone.utc).isoformat()},{action},{side},{price:.4f},{qty:.6f},"
+                    f"{pnl:.4f},{reason},{equity:.2f}\n")
+
+    # -- actions
+    def open(self, side, price, ts, equity):
+        qty = self.broker.size(equity, price)
+        if qty <= 0:
+            return
+        fill = self.broker.open(side, qty, price, ts)
+        self.live_opened_ts = ts
+        log.info("OPEN %s qty=%.6f @ %.2f", side.upper(), qty, fill)
+        self.log_trade("open", side, fill, qty, 0.0, "signal", equity)
+
+    def close(self, price, ts, reason):
+        pos = self.broker.position()
+        if not pos:
+            return
+        fill, pnl = self.broker.close(price)
+        self.cooldown_until = ts + self.cfg.cooldown_bars * self.tfms
+        self.live_opened_ts = None
+        eq = self.broker.equity(fill)
+        log.info("CLOSE %s @ %.2f pnl=%.2f reason=%s equity=%.2f", pos.side.upper(), fill, pnl, reason, eq)
+        self.log_trade("close", pos.side, fill, pos.qty, pnl, reason, eq)
+
+    # -- one polling cycle
+    def step(self):
+        cfg = self.cfg
+        ohlcv = self.ex.fetch_ohlcv(cfg.symbol, cfg.timeframe, limit=cfg.history)
+        if len(ohlcv) < 3:
+            return
+        closed = ohlcv[:-1]  # drop the still-forming candle
+        closes = [c[4] for c in closed]
+        last_ts = closed[-1][0]
+        price = float(self.ex.fetch_ticker(cfg.symbol)["last"])
+        pos = self.broker.position()
+        eq = self.broker.equity(price)
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if today != self.day:
+            self.day, self.day_start_equity, self.paused = today, eq, False
+            log.info("New UTC day %s, starting equity %.2f", today, eq)
+        if self.day_start_equity is None:
+            self.day_start_equity = eq
+
+        if not self.paused and eq <= self.day_start_equity * (1 - cfg.max_daily_loss_pct / 100):
+            log.critical("Daily loss limit hit (equity %.2f vs start %.2f). Entries paused until next UTC day.",
+                         eq, self.day_start_equity)
+            self.paused = True
+            if pos:
+                self.close(price, last_ts, "daily_loss_limit")
+                pos = None
+
+        if pos:
+            if pos.opened_ts is None:
+                self.live_opened_ts = self.live_opened_ts or last_ts
+                pos.opened_ts = self.live_opened_ts
+            held = max(0, (last_ts - pos.opened_ts) // self.tfms)
+            reason = self.strat.exit_reason(pos, price, closes, held)
+            if reason:
+                self.close(price, last_ts, reason)
+        elif not self.paused and last_ts != self.last_eval_ts:
+            self.last_eval_ts = last_ts  # evaluate entries once per closed candle
+            if last_ts >= self.cooldown_until:
+                sig = self.strat.entry_signal(closes)
+                if sig:
+                    self.open(sig, price, last_ts, eq)
+
+        if time.time() - self.last_heartbeat > 300:
+            self.last_heartbeat = time.time()
+            p = self.broker.position()
+            log.info("alive | price %.2f | equity %.2f | %s%s", price, eq,
+                     f"{p.side} @ {p.entry:.2f}" if p else "flat", " | PAUSED" if self.paused else "")
+        self.save_state()
+
+    def sleep(self, secs):
+        end = time.time() + secs
+        while self.running and time.time() < end:
+            time.sleep(0.5)
+
+    def run(self):
+        def stop(*_):
+            log.info("Stop requested, shutting down...")
+            self.running = False
+        signal.signal(signal.SIGINT, stop)
+        signal.signal(signal.SIGTERM, stop)
+        log.info("Bot started: %s %s %s mode=%s%s", self.cfg.exchange, self.cfg.symbol, self.cfg.timeframe,
+                 self.cfg.mode, "" if self.cfg.mode == "paper" else (" MAINNET" if self.cfg.mainnet else " testnet"))
+        errors = 0
+        while self.running:
+            try:
+                self.step()
+                errors = 0
+                self.sleep(self.cfg.poll_seconds)
+            except Exception as e:
+                errors += 1
+                log.error("Cycle failed (%d/%d): %s", errors, self.cfg.max_errors, e)
+                if errors >= self.cfg.max_errors:
+                    log.critical("Too many consecutive errors, halting. CHECK YOUR OPEN POSITION MANUALLY.")
+                    break
+                self.sleep(min(60, 2 ** errors))
+        self.shutdown()
+
+    def shutdown(self):
+        try:
+            pos = self.broker.position()
+            if pos and self.cfg.close_on_exit:
+                price = float(self.ex.fetch_ticker(self.cfg.symbol)["last"])
+                self.close(price, int(time.time() * 1000), "shutdown")
+            elif pos:
+                log.warning("Leaving %s position open (close_on_exit=false).", pos.side)
+            self.save_state()
+        except Exception as e:
+            log.error("Shutdown cleanup failed: %s. CHECK YOUR OPEN POSITION MANUALLY.", e)
+        log.info("Bot stopped.")
+
+
+# --------------------------------------------------------------------------- backtest
+def synthetic_candles(cfg: Config, days: int, seed: int = 7):
+    rnd = random.Random(seed)
+    step = tf_ms(cfg.timeframe)
+    n = days * 86_400_000 // step
+    price = anchor = 60000.0
+    ts = 1_700_000_000_000
+    out = []
+    for _ in range(n):
+        anchor *= 1 + rnd.gauss(0, 0.0004)
+        ret = (anchor / price - 1) * 0.02 + rnd.gauss(0, 0.0025)
+        o, c = price, price * (1 + ret)
+        h = max(o, c) * (1 + abs(rnd.gauss(0, 0.0015)))
+        l = min(o, c) * (1 - abs(rnd.gauss(0, 0.0015)))
+        out.append([ts, o, h, l, c, 1.0])
+        price, ts = c, ts + step
+    return out
+
+
+def fetch_history(ex, cfg: Config, days: int):
+    step = tf_ms(cfg.timeframe)
+    since = ex.milliseconds() - days * 86_400_000
+    out, last_seen = [], 0
+    while since < ex.milliseconds():
+        batch = ex.fetch_ohlcv(cfg.symbol, cfg.timeframe, since, 1000)
+        batch = [b for b in batch if b[0] > last_seen]
+        if not batch:
+            break
+        out += batch
+        last_seen = batch[-1][0]
+        since = last_seen + step
+        time.sleep(ex.rateLimit / 1000)
+    return out
+
+
+def backtest(cfg: Config, candles):
+    strat = Strategy(cfg)
+    broker = PaperBroker(cfg, cfg.paper_equity)
+    step = tf_ms(cfg.timeframe)
+    pending, cooldown_until = None, 0
+    pnls, peak, max_dd = [], cfg.paper_equity, 0.0
+    for i in range(strat.warmup, len(candles)):
+        ts, o, h, l, c, _ = candles[i]
+        closes = [x[4] for x in candles[max(0, i + 1 - cfg.history):i + 1]]
+        pos = broker.position()
+        if pending and not pos and ts >= cooldown_until:  # enter at next bar's open: no look-ahead
+            qty = broker.size(broker.equity(o), o)
+            broker.open(pending, qty, o, ts)
+            pos = broker.position()
+        pending = None
+        if pos:
+            adverse, favorable = (l, h) if pos.side == "long" else (h, l)
+            held = (ts - pos.opened_ts) // step
+            if pos.pnl_pct(adverse) <= -cfg.stop_loss_pct:      # stop assumed first if both touched
+                reason, px = "stop_loss", pos.price_at(-cfg.stop_loss_pct)
+            elif pos.pnl_pct(favorable) >= cfg.take_profit_pct:
+                reason, px = "take_profit", pos.price_at(cfg.take_profit_pct)
+            else:
+                reason, px = strat.soft_exit(pos, c, closes, held), c
+            if reason:
+                _, pnl = broker.close(px)
+                pnls.append(pnl)
+                cooldown_until = ts + cfg.cooldown_bars * step
+        if not broker.position() and ts >= cooldown_until:
+            pending = strat.entry_signal(closes)
+        eq = broker.equity(c)
+        peak = max(peak, eq)
+        max_dd = max(max_dd, (peak - eq) / peak * 100)
+    if broker.position():
+        _, pnl = broker.close(candles[-1][4])
+        pnls.append(pnl)
+    wins = [p for p in pnls if p > 0]
+    losses = [-p for p in pnls if p <= 0]
+    final = broker.cash
+    print("\n=== Backtest ===")
+    print(f"Candles: {len(candles)}  ({cfg.timeframe})   Trades: {len(pnls)}")
+    print(f"Start equity: {cfg.paper_equity:.2f}   End equity: {final:.2f}   "
+          f"Return: {(final / cfg.paper_equity - 1) * 100:+.2f}%")
+    if pnls:
+        print(f"Win rate: {len(wins) / len(pnls) * 100:.1f}%   "
+              f"Profit factor: {(sum(wins) / sum(losses)) if losses and sum(losses) else float('inf'):.2f}   "
+              f"Avg trade: {sum(pnls) / len(pnls):+.2f}")
+    print(f"Max drawdown: {max_dd:.2f}%")
+    print("Fees and slippage are included; funding rates are not.")
+
+
+# --------------------------------------------------------------------------- entrypoint
+def make_exchange(cfg: Config, auth: bool):
+    import ccxt  # imported lazily so synthetic backtests need no install
+    params = {"enableRateLimit": True, "options": {"defaultType": "swap"}}
+    if auth:
+        try:
+            params["apiKey"] = os.environ["EXCHANGE_API_KEY"]
+            params["secret"] = os.environ["EXCHANGE_API_SECRET"]
+        except KeyError:
+            raise SystemExit("Set EXCHANGE_API_KEY and EXCHANGE_API_SECRET environment variables.")
+        if os.environ.get("EXCHANGE_API_PASSWORD"):
+            params["password"] = os.environ["EXCHANGE_API_PASSWORD"]
+    ex = getattr(ccxt, cfg.exchange)(params)
+    if auth and not cfg.mainnet:
+        ex.set_sandbox_mode(True)
+    ex.load_markets()
+    if cfg.symbol not in ex.markets:
+        raise SystemExit(f"Symbol {cfg.symbol} not found on {cfg.exchange}.")
+    return ex
+
+
+def build_config(args) -> Config:
+    cfg = Config()
+    if args.config:
+        for k, v in json.loads(Path(args.config).read_text()).items():
+            if not hasattr(cfg, k):
+                raise SystemExit(f"Unknown config key: {k}")
+            setattr(cfg, k, v)
+    for f in fields(Config):
+        v = getattr(args, f.name, None)
+        if v is not None:
+            setattr(cfg, f.name, v)
+    validate(cfg)
+    return cfg
+
+
+def main():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--config", help="JSON file of settings (CLI flags override it)")
+    for f in fields(Config):
+        flag = "--" + f.name.replace("_", "-")
+        if f.type is bool:
+            common.add_argument(flag, action=argparse.BooleanOptionalAction, default=None)
+        else:
+            common.add_argument(flag, type=f.type, default=None)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("run", parents=[common], help="trade until stopped (Ctrl+C)")
+    bt = sub.add_parser("backtest", parents=[common], help="test the strategy on history")
+    bt.add_argument("--days", type=int, default=30)
+    bt.add_argument("--synthetic", action="store_true", help="use fake data (offline logic test only)")
+    args = ap.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                        handlers=[logging.StreamHandler(sys.stdout), logging.FileHandler("bot.log")])
+    cfg = build_config(args)
+
+    if args.cmd == "backtest":
+        if args.synthetic:
+            candles = synthetic_candles(cfg, args.days)
+            print("NOTE: synthetic data checks that the logic runs; it says nothing about real performance.")
+        else:
+            candles = fetch_history(make_exchange(cfg, auth=False), cfg, args.days)
+        backtest(cfg, candles)
+        return
+
+    live = cfg.mode == "live"
+    if live and cfg.mainnet:
+        print("You are about to trade REAL MONEY with leverage. You can lose your whole deposit.")
+        if input("Type TRADE REAL MONEY to continue: ").strip() != "TRADE REAL MONEY":
+            raise SystemExit("Aborted.")
+    ex = make_exchange(cfg, auth=live)
+    broker = LiveBroker(ex, cfg) if live else PaperBroker(cfg, cfg.paper_equity)
+    Bot(cfg, ex, broker).run()
+
+
+if __name__ == "__main__":
+    main()
